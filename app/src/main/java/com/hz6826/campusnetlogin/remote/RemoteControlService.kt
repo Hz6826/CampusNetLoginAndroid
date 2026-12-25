@@ -162,6 +162,7 @@ class RemoteControlService : Service() {
                 put("canReadSsid", canReadSsid(applicationContext))
                 put("excluded", ssid != null && ssid in controller.excludedSsids)
                 put("keepAlive", controller.keepAlive)
+                put("vpnBlocked", state.vpnBlocked)
                 put("internetReachable", reachable ?: JSONObject.NULL)
             })
             if (wantLogs > 0) {

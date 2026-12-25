@@ -10,4 +10,6 @@ data class SessionState(
     val campus: CampusState = CampusState.Unknown,
     /** 本次网络下自动/手动登录失败过，用于提示「加入排除列表」。 */
     val loginFailed: Boolean = false,
+    /** 显式绑定 Wi-Fi 被不可绕过的 VPN 拦截（EPERM），无法探测或认证校园网。 */
+    val vpnBlocked: Boolean = false,
 )

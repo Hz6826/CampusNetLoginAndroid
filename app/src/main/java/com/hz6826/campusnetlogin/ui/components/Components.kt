@@ -135,6 +135,10 @@ fun StatusCard(
             badgeText = "已连接"
             badgeColor = StatusOnline
         }
+        state.vpnBlocked -> {
+            badgeText = "VPN 拦截"
+            badgeColor = StatusWaiting
+        }
         state.campus == CampusState.OffCampus -> {
             badgeText = "无需登录"
             badgeColor = StatusDisabled
@@ -240,11 +244,12 @@ fun InternetCheckStatusCard(
         onRequestExclude = onRequestExclude,
         onRefreshAndCheck = {
             controller.refreshAndCheckInternet { reachable ->
-                Toast.makeText(
-                    context,
-                    if (reachable) "Wi-Fi 外网连接正常" else "Wi-Fi 外网尚未连通，请登录校园网",
-                    Toast.LENGTH_SHORT,
-                ).show()
+                val message = when {
+                    controller.state.vpnBlocked -> "无法访问 Wi-Fi，请将本应用加入 VPN 绕过列表"
+                    reachable -> "Wi-Fi 外网连接正常"
+                    else -> "Wi-Fi 外网尚未连通，请登录校园网"
+                }
+                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
             }
         },
     )

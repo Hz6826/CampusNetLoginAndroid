@@ -88,6 +88,7 @@ class AutoLoginService : Service() {
         // 标题用稳定的连接状态，不用「设置已保存」这类临时操作提示。
         val title = when {
             online != null -> "已连接校园网"
+            state.vpnBlocked -> "Wi-Fi 访问受限"
             state.campus == CampusState.OffCampus -> "无需登录"
             state.campus == CampusState.OnCampus -> "校园网未登录"
             else -> "等待连接"

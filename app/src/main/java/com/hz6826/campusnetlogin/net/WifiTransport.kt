@@ -7,6 +7,7 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.HttpURLConnection
 import java.net.Proxy
+import java.net.SocketException
 import java.net.URL
 import java.net.URLEncoder
 import java.net.URI
@@ -104,6 +105,30 @@ class WifiTransport(
             return redirect.isAbsolute && redirect.rawUserInfo == null &&
                 redirect.scheme.equals(portal.scheme, true) && redirect.host != null &&
                 redirect.host.equals(portal.host, true) && port(redirect) == port(portal)
+        }
+
+        /**
+         * 判断异常是否由「显式绑定 Wi-Fi 被不可绕过的 VPN 拦截（netd 返回 EPERM）」引起。
+         * Android 上 Network.bindSocket() 在非 bypassable VPN 覆盖本应用 UID 时会抛出
+         * SocketException("bindSocket failed: EPERM (Operation not permitted)")。
+         */
+        internal fun isVpnBindBlocked(error: Throwable?): Boolean {
+            var cur = error
+            val seen = HashSet<Throwable>()
+            while (cur != null && seen.add(cur)) {
+                val isSocketOrErrno = cur is SocketException ||
+                    cur.javaClass.simpleName == "ErrnoException"
+                if (isSocketOrErrno) {
+                    val msg = cur.message.orEmpty()
+                    if (msg.contains("EPERM", ignoreCase = true) ||
+                        msg.contains("Operation not permitted", ignoreCase = true)
+                    ) {
+                        return true
+                    }
+                }
+                cur = cur.cause
+            }
+            return false
         }
 
         fun encode(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")

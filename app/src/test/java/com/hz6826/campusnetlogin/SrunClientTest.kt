@@ -8,6 +8,7 @@ import com.hz6826.campusnetlogin.net.WifiTransport
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
+import java.net.SocketException
 
 class SrunClientTest {
     @Test fun captiveRedirectMustMatchConfiguredGateway() {
@@ -17,6 +18,14 @@ class SrunClientTest {
         assertFalse(WifiTransport.isConfiguredPortalRedirect(302, "http://other.example/", gateway))
         assertFalse(WifiTransport.isConfiguredPortalRedirect(302, "http://10.6.21.2:8080/", gateway))
         assertFalse(WifiTransport.isConfiguredPortalRedirect(302, "/login", gateway))
+    }
+
+    @Test fun detectsVpnBindBlockedErrors() {
+        assertTrue(WifiTransport.isVpnBindBlocked(SocketException("bindSocket failed: EPERM (Operation not permitted)")))
+        assertTrue(WifiTransport.isVpnBindBlocked(IOException("wrapper", SocketException("Operation not permitted"))))
+        assertFalse(WifiTransport.isVpnBindBlocked(SocketException("Network is unreachable")))
+        assertFalse(WifiTransport.isVpnBindBlocked(IOException("EPERM in unrelated message")))
+        assertFalse(WifiTransport.isVpnBindBlocked(null))
     }
     private val account = Account("20260001", "test-password")
     private val token = "0123456789abcdef0123456789abcdef"

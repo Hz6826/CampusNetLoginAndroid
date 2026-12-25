@@ -70,6 +70,8 @@ class SessionController(context: Context) {
     private var refreshPending = false
     private var campusMisses = 0
     private var autoLoginAttempts = 0
+    private var lastValidationReportNetwork: Network? = null
+    private var lastValidationReportAt = 0L
     private val wifiNetworks = linkedSetOf<Network>()
     private var authenticatedAccount: Account? = null
     private val callback = object : ConnectivityManager.NetworkCallback() {
@@ -177,10 +179,13 @@ class SessionController(context: Context) {
             authenticatedAccount = null
             campusMisses = 0
             autoLoginAttempts = 0
+            lastValidationReportNetwork = null
+            lastValidationReportAt = 0L
             state = state.copy(
                 online = null,
                 campus = if (network == null) CampusState.OffCampus else CampusState.Unknown,
                 loginFailed = false,
+                vpnBlocked = false,
             )
             publish(
                 if (network == null) "请先连接校园 Wi-Fi" else "Wi-Fi 已连接，正在查询…",
@@ -188,7 +193,7 @@ class SessionController(context: Context) {
             )
         } else if (!force) return
         if (network != null && isCurrentNetworkExcluded()) {
-            state = state.copy(campus = CampusState.OffCampus, online = null, loginFailed = false)
+            state = state.copy(campus = CampusState.OffCampus, online = null, loginFailed = false, vpnBlocked = false)
             settleStatus()
             if (force) publish("当前 Wi-Fi 已在排除列表，不自动登录", log = false, level = "INFO")
             return
@@ -260,11 +265,15 @@ class SessionController(context: Context) {
             label = "开始登录…",
             baseOverride = updated.baseUrl,
             silent = automatic,
-            onFailure = { failedNetwork, _ ->
-                // 服务器返回的认证错误也应提示排除当前 Wi-Fi。
+            onFailure = { failedNetwork, error ->
                 if (!closed && failedNetwork == currentNetwork) {
-                    state = state.copy(loginFailed = true, campus = CampusState.OnCampus)
-                    emit()
+                    if (WifiTransport.isVpnBindBlocked(error)) {
+                        applyVpnBlocked(silent = automatic)
+                    } else {
+                        // 服务器返回的认证错误也应提示排除当前 Wi-Fi。
+                        state = state.copy(loginFailed = true, campus = CampusState.OnCampus, vpnBlocked = false)
+                        emit()
+                    }
                 }
             },
         ) { client, network, _ ->
@@ -284,7 +293,13 @@ class SessionController(context: Context) {
                     authenticatedAccount = updated
                     autoLoginAttempts = 0
                     accountStore.markLoggedIn()
-                    state = state.copy(online = OnlineInfo.from(result), campus = CampusState.OnCampus, loginFailed = false)
+                    state = state.copy(
+                        online = OnlineInfo.from(result),
+                        campus = CampusState.OnCampus,
+                        loginFailed = false,
+                        vpnBlocked = false,
+                    )
+                    requestWifiValidationIfNeeded(network, force = true)
                     publish("已连接校园网", level = "SUCCESS")
                 }
             }
@@ -338,11 +353,20 @@ class SessionController(context: Context) {
                 main.post {
                     if (!closed && network == currentNetwork) {
                         applySnapshot(info, CampusState.OnCampus, automatic)
+                        if (info != null) requestWifiValidationIfNeeded(network)
                     }
                 }
                 if (info == null) shouldLogin = true
             } catch (e: Exception) {
                 if (network == null) throw e
+                if (WifiTransport.isVpnBindBlocked(e)) {
+                    main.post {
+                        if (!closed && network == currentNetwork) {
+                            applyVpnBlocked(silent = automatic)
+                        }
+                    }
+                    throw e
+                }
                 val redirect = runCatching { transport!!.isCampusPortalRedirect() }.getOrDefault(false)
                 main.post {
                     if (!closed && network == currentNetwork) {
@@ -352,6 +376,9 @@ class SessionController(context: Context) {
                         } else if (++campusMisses >= 3) {
                             // 连续失败才判定非校园网，避免一次探测超时把自动检测永久关掉。
                             campusMisses = 0
+                            if (automatic) {
+                                log("WARN", "连续探测认证网关失败（${e.javaClass.simpleName}），已判定为非校园网环境")
+                            }
                             applySnapshot(null, CampusState.OffCampus, automatic)
                         }
                     }
@@ -371,20 +398,33 @@ class SessionController(context: Context) {
         runTask("刷新状态并检测外网…") { client, network, transport ->
             var info: OnlineInfo? = null
             var campus = CampusState.OffCampus
+            var vpnBlocked = false
             try {
                 val result = client!!.query()
                 info = OnlineInfo.from(result)
                 campus = CampusState.OnCampus
             } catch (e: Exception) {
-                if (network != null) {
+                if (WifiTransport.isVpnBindBlocked(e)) {
+                    vpnBlocked = true
+                    campus = CampusState.Unknown
+                } else if (network != null) {
                     val redirect = runCatching { transport!!.isCampusPortalRedirect() }.getOrDefault(false)
                     campus = if (redirect) CampusState.OnCampus else CampusState.OffCampus
                 }
             }
-            val reachable = transport?.let { runCatching { it.checkInternet() }.getOrDefault(false) } ?: false
+            val reachable = if (vpnBlocked) {
+                false
+            } else {
+                transport?.let { runCatching { it.checkInternet() }.getOrDefault(false) } ?: false
+            }
             main.post {
                 if (!closed && network == currentNetwork) {
-                    applySnapshot(info, campus, silent = false)
+                    if (vpnBlocked) {
+                        applyVpnBlocked(silent = false)
+                    } else {
+                        applySnapshot(info, campus, silent = false)
+                        if (info != null && network != null) requestWifiValidationIfNeeded(network)
+                    }
                     onInternetResult(reachable)
                 }
             }
@@ -467,10 +507,11 @@ class SessionController(context: Context) {
                 task(transport?.let { SrunClient(it) }, network, transport)
             } catch (e: Exception) {
                 if (!silent) {
-                    val message = when (e) {
-                        is SocketTimeoutException -> "请求超时，请检查校园 Wi-Fi 后重试"
-                        is IOException -> "网络请求失败，请检查校园 Wi-Fi 和认证地址"
-                        is IllegalArgumentException, is IllegalStateException -> e.message ?: "操作失败"
+                    val message = when {
+                        WifiTransport.isVpnBindBlocked(e) -> "无法访问 Wi-Fi，请将本应用加入 VPN 绕过列表"
+                        e is SocketTimeoutException -> "请求超时，请检查校园 Wi-Fi 后重试"
+                        e is IOException -> "网络请求失败，请检查校园 Wi-Fi 和认证地址"
+                        e is IllegalArgumentException || e is IllegalStateException -> e.message ?: "操作失败"
                         else -> "操作失败，请检查配置后重试"
                     }
                     // 不记录异常堆栈、原始响应或请求 URL，避免暴露认证参数。
@@ -500,11 +541,37 @@ class SessionController(context: Context) {
         return true
     }
 
+    /**
+     * 校园网认证通过后，Android 可能仍将 Wi-Fi 停留在 CAPTIVE_PORTAL（未验证）状态，
+     * 导致默认路由和 VPN 继续走移动数据。主动上报连通性以触发系统立刻重做 204 探测。
+     */
+    private fun requestWifiValidationIfNeeded(network: Network?, force: Boolean = false) {
+        if (network == null) return
+        val caps = runCatching { connectivity.getNetworkCapabilities(network) }.getOrNull()
+        if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return
+        val now = System.currentTimeMillis()
+        if (!force && lastValidationReportNetwork == network && now - lastValidationReportAt < 60_000L) return
+        lastValidationReportNetwork = network
+        lastValidationReportAt = now
+        runCatching { connectivity.reportNetworkConnectivity(network, true) }
+    }
+
+    private fun applyVpnBlocked(silent: Boolean) {
+        val changed = !state.vpnBlocked
+        state = state.copy(online = null, loginFailed = false, vpnBlocked = true)
+        if (silent) {
+            if (changed) log("WARN", "无法访问 Wi-Fi（可能被 VPN 拦截），请将本应用加入 VPN 绕过列表")
+            settleStatus()
+        } else {
+            publish(settledStatusText(), log = changed, level = "WARN")
+        }
+    }
+
     private fun applySnapshot(info: OnlineInfo?, campus: CampusState, silent: Boolean) {
         // 流量/时长每轮都会变，不能拿整个 OnlineInfo 判断“变化”，否则静默轮询会刷屏日志。
-        val changed = (state.online != null) != (info != null) || state.campus != campus
+        val changed = (state.online != null) != (info != null) || state.campus != campus || state.vpnBlocked
         val failed = if (info != null || campus == CampusState.OffCampus) false else state.loginFailed
-        state = state.copy(online = info, campus = campus, loginFailed = failed)
+        state = state.copy(online = info, campus = campus, loginFailed = failed, vpnBlocked = false)
         if (silent) {
             if (changed) log(if (info != null) "SUCCESS" else "WARN", if (info != null) "已连接校园网" else "校园网未登录")
             // 静默刷新也要把「正在查询…」之类的过渡状态收敛成最终状态，否则会一直卡住。
@@ -516,6 +583,7 @@ class SessionController(context: Context) {
 
     private fun settledStatusText(): String = when {
         state.online != null -> "已连接校园网"
+        state.vpnBlocked -> "无法访问 Wi-Fi，请将本应用加入 VPN 绕过列表"
         state.campus == CampusState.OnCampus -> "校园网未登录"
         state.campus == CampusState.OffCampus -> "当前不是校园网环境"
         else -> "正在查询校园网络…"
